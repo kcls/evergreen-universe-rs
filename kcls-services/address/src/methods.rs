@@ -10,6 +10,7 @@
 use eg::Editor;
 use eg::EgResult;
 use eg::EgValue;
+use eg::common::settings::Settings;
 use eg::osrf::app::ApplicationWorker;
 use eg::osrf::message;
 use eg::osrf::method::{ParamCount, ParamDataType, StaticMethodDef, StaticParam};
@@ -640,7 +641,19 @@ pub fn home_org(
         }
     };
 
-    let org_list = editor.json_query(query)?;
+    // Only branches that accept pending (self-registered) patrons can be
+    // a home library.  The setting inherits from ancestor org units.
+    let mut settings = Settings::new(&editor);
+    let mut org_list = Vec::new();
+
+    for org in editor.json_query(query)? {
+        if settings
+            .get_value_at_org("opac.allow_pending_user", org.id()?)?
+            .boolish()
+        {
+            org_list.push(org);
+        }
+    }
 
     for org in &org_list {
         let code = org["shortname"].string()?;
