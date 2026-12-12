@@ -50,6 +50,8 @@ struct ParsedGatewayRequest {
     method: Option<eg::osrf::message::MethodCall>,
     format: idl::DataFormat,
     http_method: String,
+    /// The locale the request asks for, if any; see request_locale().
+    locale: Option<String>,
 }
 
 /// Just the stuff we need.
@@ -58,6 +60,10 @@ struct ParsedHttpRequest {
     method: String,
     /// Only POST requests will have an HTTP body
     body: Option<String>,
+    /// The X-OpenSRF-Language header's value.
+    opensrf_language: Option<String>,
+    /// The Accept-Language header's value.
+    accept_language: Option<String>,
 }
 
 struct GatewayHandler {
@@ -159,6 +165,8 @@ impl GatewayHandler {
         // Avoid cloning the method which could be a big pile o' JSON.
         // We know method is non-None here.
         let method = request.method.take().unwrap();
+
+        use_locale(request.locale.as_deref());
 
         // Unique thread used to correlate the responses below with this
         // specific request.
@@ -364,13 +372,20 @@ impl GatewayHandler {
                 // once full parsed.
                 header_byte_count = res.unwrap();
 
+                let mut opensrf_language = None;
+                let mut accept_language = None;
+
                 for header in req.headers.iter() {
-                    if header.name.to_lowercase().as_str() == "content-length" {
-                        let len = String::from_utf8_lossy(header.value);
-                        if let Ok(size) = len.parse::<usize>() {
-                            content_length = size;
-                            break;
+                    let value = || String::from_utf8_lossy(header.value).to_string();
+                    match header.name.to_lowercase().as_str() {
+                        "content-length" => {
+                            if let Ok(size) = value().parse::<usize>() {
+                                content_length = size;
+                            }
                         }
+                        "x-opensrf-language" => opensrf_language = Some(value()),
+                        "accept-language" => accept_language = Some(value()),
+                        _ => {}
                     }
                 }
 
@@ -388,6 +403,8 @@ impl GatewayHandler {
                     method,
                     path,
                     body: None,
+                    opensrf_language,
+                    accept_language,
                 });
             }
 
@@ -446,6 +463,7 @@ impl GatewayHandler {
 
         let mut method: Option<String> = None;
         let mut service: Option<String> = None;
+        let mut locale: Option<String> = None;
         let mut params: Vec<EgValue> = Vec::new();
         let mut format = idl::DataFormat::Fieldmapper;
 
@@ -461,6 +479,7 @@ impl GatewayHandler {
             match k.as_ref() {
                 "method" => method = Some(v.to_string()),
                 "service" => service = Some(v.to_string()),
+                "locale" => locale = Some(v.to_string()),
                 "param" => {
                     let jval = serde_json::from_str(&v)
                         .map_err(|e| format!("Cannot parse parameter: {e} : {v}"))?;
@@ -489,11 +508,18 @@ impl GatewayHandler {
 
         let osrf_method = eg::osrf::message::MethodCall::new(method, params);
 
+        let locale = request_locale(
+            locale.as_deref(),
+            http_req.opensrf_language.as_deref(),
+            http_req.accept_language.as_deref(),
+        );
+
         Ok(ParsedGatewayRequest {
             format,
             service,
             method: Some(osrf_method),
             http_method: http_req.method.to_string(),
+            locale,
         })
     }
 
@@ -513,6 +539,10 @@ impl GatewayHandler {
             method.method(),
             log_params
         );
+
+        if let Some(locale) = req.locale.as_deref() {
+            log::debug!("[{}] Requested locale: {locale}", request.address);
+        }
 
         // Also log as INFO e.g. gateway.xx.log
         log::info!(
@@ -553,6 +583,35 @@ impl mptc::RequestHandler for GatewayHandler {
             .map_err(|e| format!("Error shutting down worker stream socket: {e}"))?;
 
         result.map_err(|e| format!("{e}"))
+    }
+}
+
+/// The locale a request asks for, as the C gateway (osrf_json_gateway.c)
+/// finds it: the `locale` parameter, else the X-OpenSRF-Language header,
+/// else Accept-Language, taking the first of a list.  Unlike the C
+/// gateway, a language tag's parameters (`;q=0.8`) are dropped, which
+/// the locale check in set_thread_locale() would otherwise refuse.
+fn request_locale(
+    param: Option<&str>,
+    opensrf_language: Option<&str>,
+    accept_language: Option<&str>,
+) -> Option<String> {
+    let value = param.or(opensrf_language).or(accept_language)?;
+    let first = value.split(',').next().unwrap_or_default();
+    let tag = first.split(';').next().unwrap_or_default().trim();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+/// Send this thread's next request in `locale`, or the default.
+///
+/// The locale is read from the thread when a message is serialized.
+/// Workers are reused across requests, and parsing a reply adopts the
+/// reply's locale, so every request starts from the default.  An
+/// invalid locale is logged, and the default kept.
+fn use_locale(locale: Option<&str>) {
+    eg::osrf::message::reset_thread_locale();
+    if let Some(locale) = locale {
+        eg::osrf::message::set_thread_locale(locale);
     }
 }
 
@@ -664,4 +723,59 @@ fn main() {
     }
 
     server.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{request_locale, use_locale};
+    use evergreen::osrf::message::{
+        thread_locale, Message, MessageType, MethodCall, Payload, TransportMessage,
+    };
+
+    /// The locale a request sent now would carry.
+    fn sent_locale() -> String {
+        let method = MethodCall::new("open-ils.actor.org_tree.retrieve", vec![]);
+        let msg = Message::new(MessageType::Request, 1, Payload::Method(method));
+        let tm = TransportMessage::with_body("to", "from", "thread", msg);
+        let json = tm.to_json_value().unwrap().to_string();
+        let at = json.find("\"locale\":\"").expect("a locale") + "\"locale\":\"".len();
+        json[at..].split('"').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn each_request_goes_out_in_its_own_locale_or_the_default() {
+        use_locale(Some("fr-CA"));
+        assert_eq!(sent_locale(), "fr-CA");
+        assert_eq!(thread_locale(), "fr-CA");
+
+        // Not the previous request's.
+        use_locale(None);
+        assert_eq!(sent_locale(), "en-US");
+
+        use_locale(Some("fr-CA"));
+        use_locale(Some("not;a locale"));
+        assert_eq!(sent_locale(), "en-US");
+    }
+
+    #[test]
+    fn the_locale_param_comes_first_then_the_headers() {
+        let lc = |p, o, a| request_locale(p, o, a);
+        assert_eq!(
+            lc(Some("fr-CA"), Some("es-US"), Some("en-US")),
+            Some("fr-CA".into())
+        );
+        assert_eq!(lc(None, Some("es-US"), Some("en-US")), Some("es-US".into()));
+        assert_eq!(lc(None, None, Some("en-US")), Some("en-US".into()));
+        assert_eq!(lc(None, None, None), None);
+    }
+
+    #[test]
+    fn a_list_gives_its_first_tag_without_parameters() {
+        let accept = |a| request_locale(None, None, Some(a));
+        assert_eq!(accept("fr-CA, en-US;q=0.5"), Some("fr-CA".into()));
+        assert_eq!(accept("fr-CA;q=0.9, en-US"), Some("fr-CA".into()));
+        assert_eq!(accept(" es-US ,fr"), Some("es-US".into()));
+        assert_eq!(accept(""), None);
+        assert_eq!(accept(" ;q=1"), None);
+    }
 }
