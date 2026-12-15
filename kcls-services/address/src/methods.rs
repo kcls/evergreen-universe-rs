@@ -747,33 +747,49 @@ pub fn district_of_residence(
         let shapefile = path.to_string_lossy().to_string();
 
         if shapefile_contains(&shapefile, lat, long)? {
-            let mut name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
 
             // Should never happen but lets avoid chaos
-            if name.is_empty() {
+            if stem.is_empty() {
                 continue;
             }
 
-            if &name[0..1] == "_" {
-                // Some stat cats start with a space character for sorting.
-                // On disk they start with an underscore.
-                name = name.replacen('_', " ", 1);
-            }
-
-            return session.respond(name);
+            return session.respond(district_name(stem));
         }
     }
 
     Ok(())
 }
 
+/// Maps a district shapefile's file stem to the district's name as stored
+/// in config.district_of_residence.
+///
+/// On disk every space is an underscore, including the leading space some
+/// names carry for sorting (e.g. "_KCLS" is " KCLS").
+fn district_name(file_stem: &str) -> String {
+    file_stem.replace('_', " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn district_names_match_database_values() {
+        assert_eq!(district_name("_KCLS"), " KCLS");
+        assert_eq!(
+            district_name("Everett_Public_Library"),
+            "Everett Public Library"
+        );
+        assert_eq!(
+            district_name("Jefferson_County_Rural_Library_District"),
+            "Jefferson County Rural Library District"
+        );
+        assert_eq!(
+            district_name("Sno-Isle_Regional_Library"),
+            "Sno-Isle Regional Library"
+        );
+    }
 
     /// Org unit coordinates: (name, lat, long)
     const ORG_UNITS: [(&str, f64, f64); 2] = [
